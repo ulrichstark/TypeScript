@@ -2769,7 +2769,10 @@ func IsParseTreeNode(node *Node) bool {
 
 // Returns a token if position is in [start-of-leading-trivia, end), includes JSDoc only if requested
 func GetNodeAtPosition(file *SourceFile, position int, includeJSDoc bool) *Node {
-	current := file.AsNode()
+	return getDescendantAtPosition(file, file.AsNode(), position, includeJSDoc)
+}
+
+func getDescendantAtPosition(file *SourceFile, current *Node, position int, includeJSDoc bool) *Node {
 	for {
 		var child *Node
 		if includeJSDoc {
@@ -2798,6 +2801,39 @@ func GetNodeAtPosition(file *SourceFile, position int, includeJSDoc bool) *Node 
 
 func nodeContainsPosition(node *Node, position int) bool {
 	return node.Kind >= KindFirstNode && node.Pos() <= position && (position < node.End() || position == node.End() && node.Kind == KindEndOfFile)
+}
+
+// ascendingNodeFinder is GetNodeAtPosition for positions that never decrease. It doesn't visit the statements before the
+// last position again, so that looking up many positions doesn't take quadratic time in a file with many statements.
+type ascendingNodeFinder struct {
+	file         *SourceFile
+	includeJSDoc bool
+	// The number of leading statements that end at or before the last position. Statements reparsed from JSDoc can be
+	// nested in the range of a later one, so this is not a position to binary search for.
+	passed int
+}
+
+func (f *ascendingNodeFinder) find(position int) *Node {
+	if f.includeJSDoc {
+		for _, jsdoc := range f.file.AsNode().JSDoc(f.file) {
+			if nodeContainsPosition(jsdoc, position) {
+				return GetNodeAtPosition(f.file, position, f.includeJSDoc)
+			}
+		}
+	}
+	statements := f.file.Statements.Nodes
+	for f.passed < len(statements) && statements[f.passed].End() <= position {
+		f.passed++
+	}
+	for _, statement := range statements[f.passed:] {
+		if nodeContainsPosition(statement, position) {
+			return getDescendantAtPosition(f.file, statement, position, f.includeJSDoc)
+		}
+	}
+	if endOfFile := f.file.EndOfFileToken; endOfFile != nil && nodeContainsPosition(endOfFile, position) {
+		return getDescendantAtPosition(f.file, endOfFile, position, f.includeJSDoc)
+	}
+	return f.file.AsNode()
 }
 
 func findImportOrRequire(text string, start int) (index int, size int) {
@@ -2834,9 +2870,10 @@ func ForEachDynamicImportOrRequireCall(
 	cb func(node *Node, argument *Expression) bool,
 ) bool {
 	isJavaScriptFile := IsInJSFile(file.AsNode())
+	finder := ascendingNodeFinder{file: file, includeJSDoc: isJavaScriptFile && includeTypeSpaceImports}
 	lastIndex, size := findImportOrRequire(file.Text(), 0)
 	for lastIndex >= 0 {
-		node := GetNodeAtPosition(file, lastIndex, isJavaScriptFile && includeTypeSpaceImports)
+		node := finder.find(lastIndex)
 		if isJavaScriptFile && IsRequireCall(node, requireStringLiteralLikeArgument) {
 			if cb(node, node.Arguments()[0]) {
 				return true
