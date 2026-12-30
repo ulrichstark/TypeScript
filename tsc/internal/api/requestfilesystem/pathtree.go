@@ -85,8 +85,8 @@ func (node *requestPathNode) replacesSubtree() bool {
 	return false
 }
 
-func requestPathAncestors(path tspath.PathKey) []tspath.PathKey {
-	var paths []tspath.PathKey
+// requestPathAncestors returns path and its ancestors, from the root down, appended to paths.
+func requestPathAncestors(path tspath.PathKey, paths []tspath.PathKey) []tspath.PathKey {
 	for {
 		paths = append(paths, path)
 		parent := path.Parent()
@@ -100,7 +100,7 @@ func requestPathAncestors(path tspath.PathKey) []tspath.PathKey {
 }
 
 func (node *requestPathNode) ensure(path tspath.PathKey) *requestPathNode {
-	for _, ancestor := range requestPathAncestors(path) {
+	for _, ancestor := range requestPathAncestors(path, nil) {
 		if node.children == nil {
 			node.children = make(map[tspath.PathKey]*requestPathNode)
 		}
@@ -114,21 +114,63 @@ func (node *requestPathNode) ensure(path tspath.PathKey) *requestPathNode {
 	return node
 }
 
+// requestPathWalkResult is everything the tree knows about a path.
+type requestPathWalkResult struct {
+	// The node of the path itself, or nil.
+	node     *requestPathNode
+	fallback requestFallback
+	// Whether a proper ancestor of the path is a file.
+	hasFileAncestor bool
+	// The symlink closest to the root among the path and its ancestors, or nil.
+	symlink     *requestSymlink
+	symlinkPath tspath.PathKey
+}
+
+func (r requestPathWalkResult) info() vfs.FileInfo {
+	if r.node == nil {
+		return nil
+	}
+	info, _ := r.node.entry.(vfs.FileInfo)
+	return info
+}
+
 func (node *requestPathNode) lookup(path tspath.PathKey) (*requestPathNode, requestFallback) {
-	fallback := requestFallbackInherit
-	for _, ancestor := range requestPathAncestors(path) {
+	result := node.walk(path)
+	return result.node, result.fallback
+}
+
+func (node *requestPathNode) walk(path tspath.PathKey) requestPathWalkResult {
+	result := requestPathWalkResult{fallback: requestFallbackInherit}
+	if node == nil {
+		return result
+	}
+	if node.fallback != requestFallbackInherit {
+		result.fallback = node.fallback
+	}
+	// Deep enough for nearly every path, and doesn't escape.
+	var buffer [24]tspath.PathKey
+	for _, ancestor := range requestPathAncestors(path, buffer[:0]) {
+		node = node.children[ancestor]
 		if node == nil {
 			break
 		}
 		if node.fallback != requestFallbackInherit {
-			fallback = node.fallback
+			result.fallback = node.fallback
 		}
-		node = node.children[ancestor]
+		switch entry := node.entry.(type) {
+		case *requestFile:
+			if ancestor != path {
+				result.hasFileAncestor = true
+			}
+		case *requestSymlink:
+			if result.symlink == nil {
+				result.symlink = entry
+				result.symlinkPath = ancestor
+			}
+		}
 	}
-	if node != nil && node.fallback != requestFallbackInherit {
-		fallback = node.fallback
-	}
-	return node, fallback
+	result.node = node
+	return result
 }
 
 func (node *requestPathNode) walkSymlinks(visit func(tspath.PathKey, *requestSymlink)) {
@@ -232,36 +274,6 @@ func composeRequestPaths(base *requestPathNode, overlay *requestPathNode, fallba
 		result.hasSymlinks = result.hasSymlinks || child.hasSymlinks
 	}
 	return &result
-}
-
-func (node *requestPathNode) firstSymlink(path tspath.PathKey) (tspath.PathKey, *requestSymlink) {
-	for _, ancestor := range requestPathAncestors(path) {
-		if node == nil {
-			break
-		}
-		node = node.children[ancestor]
-		if node != nil {
-			if symlink, ok := node.entry.(*requestSymlink); ok {
-				return ancestor, symlink
-			}
-		}
-	}
-	return "", nil
-}
-
-func (node *requestPathNode) containsFileAncestor(path tspath.PathKey) bool {
-	for _, ancestor := range requestPathAncestors(path) {
-		if node == nil {
-			return false
-		}
-		node = node.children[ancestor]
-		if ancestor != path && node != nil {
-			if _, ok := node.entry.(*requestFile); ok {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func requestPathContains(parent tspath.PathKey, path tspath.PathKey) bool {

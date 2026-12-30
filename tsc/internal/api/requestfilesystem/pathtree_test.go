@@ -66,7 +66,7 @@ func TestRequestPathTreeFileReplacesSubtree(t *testing.T) {
 	assert.Assert(t, ok)
 	assert.Equal(t, file.content, "new")
 	assert.Equal(t, len(node.children), 0)
-	assert.Assert(t, compacted.containsFileAncestor("/dir/old.ts"))
+	assert.Assert(t, compacted.walk("/dir/old.ts").hasFileAncestor)
 	previous, _ := base.lookup("/dir/old.ts")
 	previousFile, ok := previous.entry.(*requestFile)
 	assert.Assert(t, ok)

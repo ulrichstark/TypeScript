@@ -77,7 +77,9 @@ type requestFileSystem struct {
 }
 
 type resolvedRequestPath struct {
-	path            tspath.RootedPath
+	path tspath.RootedPath
+	// The lookup result of path.
+	local           requestPathWalkResult
 	followedSymlink bool
 	host            bool
 	ok              bool
@@ -295,8 +297,7 @@ func (s requestFileSystem) applyTo(base requestFileSystem) requestFileSystem {
 }
 
 func (s requestFileSystem) blocksFallback(path tspath.RootedPath) bool {
-	_, fallback := s.paths.lookup(s.caseSensitivity.PathKey(path))
-	return fallback == requestFallbackMissing
+	return s.lookupLocal(path).fallback == requestFallbackMissing
 }
 
 func (s requestFileSystem) toAbsolutePath(path string) tspath.RootedPath {
@@ -322,25 +323,36 @@ func (s requestFileSystem) registerDirectory(directoryName tspath.RootedDirector
 	}
 }
 
+func (s requestFileSystem) lookupLocal(path tspath.RootedPath) requestPathWalkResult {
+	return s.paths.walk(s.caseSensitivity.PathKey(path))
+}
+
 func (s requestFileSystem) resolvePath(path tspath.RootedPath) resolvedRequestPath {
-	result := resolvedRequestPath{path: path, ok: true}
-	seen := make(map[tspath.PathKey]struct{})
+	return s.resolveLocal(path, s.lookupLocal(path))
+}
+
+// resolveLocal follows the symlinks of a path whose lookup result is local.
+func (s requestFileSystem) resolveLocal(path tspath.RootedPath, local requestPathWalkResult) resolvedRequestPath {
+	result := resolvedRequestPath{path: path, local: local, ok: true}
+	var seen map[tspath.PathKey]struct{}
 	for {
-		canonicalPath := s.caseSensitivity.PathKey(result.path)
-		if s.paths.containsFileAncestor(canonicalPath) {
+		if result.local.hasFileAncestor {
 			result.ok = false
 			return result
 		}
-		matchPath, match := s.paths.firstSymlink(canonicalPath)
-		if matchPath == "" {
+		match := result.local.symlink
+		if match == nil {
 			result.host = s.isHostPath(result.path)
 			return result
 		}
-		if _, ok := seen[matchPath]; ok {
+		if _, ok := seen[result.local.symlinkPath]; ok {
 			result.ok = false
 			return result
 		}
-		seen[matchPath] = struct{}{}
+		if seen == nil {
+			seen = make(map[tspath.PathKey]struct{})
+		}
+		seen[result.local.symlinkPath] = struct{}{}
 		result.followedSymlink = true
 		suffix, ok := s.caseSensitivity.TrimPrefix(result.path.AsString(), match.linkName.AsString())
 		if !ok {
@@ -348,6 +360,7 @@ func (s requestFileSystem) resolvePath(path tspath.RootedPath) resolvedRequestPa
 			return result
 		}
 		result.path = tspath.RootedPathFromAbsolute(tspath.CombinePaths(match.target.AsString(), strings.TrimPrefix(suffix, "/")))
+		result.local = s.lookupLocal(result.path)
 		if match.host {
 			result.host = true
 			return result
@@ -356,6 +369,9 @@ func (s requestFileSystem) resolvePath(path tspath.RootedPath) resolvedRequestPa
 }
 
 func (s requestFileSystem) isHostPath(path tspath.RootedPath) bool {
+	if !s.paths.hasSymlinks {
+		return false
+	}
 	canonicalPath := s.caseSensitivity.PathKey(path)
 	found := false
 	s.paths.walkSymlinks(func(_ tspath.PathKey, symlink *requestSymlink) {
@@ -399,24 +415,15 @@ func (s requestFileSystem) aliasesForPath(path tspath.RootedPath) []tspath.Roote
 	return aliases
 }
 
-func (s requestFileSystem) localPathInfo(path tspath.RootedPath) (vfs.FileInfo, requestFallback) {
-	node, fallback := s.paths.lookup(s.caseSensitivity.PathKey(path))
-	if node == nil {
-		return nil, fallback
-	}
-	info, _ := node.entry.(vfs.FileInfo)
-	return info, fallback
-}
-
 func (s requestFileSystem) lookupPath(path tspath.RootedPath) requestPathLookup {
-	info, pathFallback := s.localPathInfo(path)
-	if info != nil {
+	local := s.lookupLocal(path)
+	if info := local.info(); info != nil {
 		return requestPathLookup{path: path, info: info, ok: true}
 	}
-	if pathFallback == requestFallbackMissing {
+	if local.fallback == requestFallbackMissing {
 		return requestPathLookup{}
 	}
-	resolved := s.resolvePath(path)
+	resolved := s.resolveLocal(path, local)
 	if !resolved.ok {
 		return requestPathLookup{}
 	}
@@ -425,11 +432,11 @@ func (s requestFileSystem) lookupPath(path tspath.RootedPath) requestPathLookup 
 		followedSymlink: resolved.followedSymlink,
 		ok:              true,
 	}
-	resolvedInfo, resolvedFallback := s.localPathInfo(resolved.path)
+	resolvedInfo := resolved.local.info()
 	if !resolved.host && resolvedInfo != nil {
 		result.info = resolvedInfo
 	} else if resolved.host || s.kind == KindLayer {
-		if resolvedFallback == requestFallbackMissing {
+		if resolved.local.fallback == requestFallbackMissing {
 			return requestPathLookup{}
 		}
 		result.fileSystem = s.base
@@ -549,10 +556,8 @@ func (s requestFileSystem) filterLocalEntries(directoryName tspath.RootedDirecto
 	filter := func(values []string) []string {
 		return slices.DeleteFunc(values, func(name string) bool {
 			path := directoryName.ResolveDirectory(name).AsPath()
-			if info, _ := s.localPathInfo(path); info != nil {
-				return false
-			}
-			return s.blocksFallback(path)
+			local := s.lookupLocal(path)
+			return local.info() == nil && local.fallback == requestFallbackMissing
 		})
 	}
 	result.Files = filter(result.Files)
@@ -566,7 +571,7 @@ func (s requestFileSystem) filterLocalEntries(directoryName tspath.RootedDirecto
 }
 
 func (s requestFileSystem) getLocalEntries(directoryName tspath.RootedPath) (entries vfs.Entries, explicit bool, ok bool) {
-	node, _ := s.paths.lookup(s.caseSensitivity.PathKey(directoryName))
+	node := s.lookupLocal(directoryName).node
 	entries, ok = node.entries()
 	if node != nil {
 		if directory, isDirectory := node.entry.(*requestDirectory); isDirectory {
@@ -639,9 +644,8 @@ func (s requestFileSystem) addSymlinkEntries(directoryName tspath.RootedPath, en
 		result.Symlinks = map[string]struct{}{}
 	}
 
-	directoryPath := s.caseSensitivity.PathKey(directoryName)
 	var links []requestSymlink
-	if node, _ := s.paths.lookup(directoryPath); node != nil {
+	if node := s.lookupLocal(directoryName).node; node != nil {
 		for _, child := range node.children {
 			if symlink, ok := child.entry.(*requestSymlink); ok {
 				links = append(links, *symlink)

@@ -13,6 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/trackingvfs"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfsmock"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfstest"
 	"gotest.tools/v3/assert"
 )
@@ -2218,4 +2219,32 @@ func TestRequestFileSystem(t *testing.T) {
 
 		assert.Assert(t, base.SeenFiles.Has("C:/Host/node_modules/host-pkg/index.d.ts"))
 	})
+}
+
+func BenchmarkLayerLookup(b *testing.B) {
+	base := &vfsmock.FSMock{
+		CaseSensitivityFunc: func() tspath.CaseSensitivity { return tspath.CaseInsensitive },
+		FileExistsFunc:      func(path tspath.RootedFilePath) bool { return false },
+		DirectoryExistsFunc: func(path tspath.RootedDirectoryPath) bool { return false },
+	}
+	for _, test := range []struct {
+		name   string
+		params *RequestFileSystem
+	}{
+		{"file", &RequestFileSystem{Kind: KindLayer, Files: map[string]string{"/repo/packages/a/tsconfig.json": "{}"}}},
+		{"file and unrelated symlink", &RequestFileSystem{
+			Kind:     KindLayer,
+			Files:    map[string]string{"/repo/packages/a/tsconfig.json": "{}"},
+			Symlinks: map[string]RequestSymlink{"/other/link": {Target: "/other/target"}},
+		}},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			fileSystem, err := NewForUpdate(test.params, base, "/repo", &project.FileChangeSummary{})
+			assert.NilError(b, err)
+			b.ReportAllocs()
+			for b.Loop() {
+				fileSystem.FileExists("/repo/packages/a/node_modules/@scope/Package/dist/index.d.ts")
+			}
+		})
+	}
 }
