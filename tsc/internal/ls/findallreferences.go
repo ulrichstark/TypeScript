@@ -683,7 +683,9 @@ func (l *LanguageService) provideSymbolsAndEntriesAtPosition(ctx context.Context
 		return SymbolAndEntriesData{OriginalNode: node, Position: position}, false
 	}
 
-	entries := l.getSymbolAndEntries(ctx, position, node, program, isRename, implementations)
+	// Finding implementations runs a search for every implementation found; they all share this cache.
+	cache := newSearchCache(program.GetSourceFiles())
+	entries := l.getSymbolAndEntries(ctx, position, node, program, isRename, implementations, cache)
 	if !implementations {
 		return SymbolAndEntriesData{OriginalNode: node, SymbolsAndEntries: entries, Position: position}, true
 	}
@@ -716,7 +718,7 @@ func (l *LanguageService) provideSymbolsAndEntriesAtPosition(ctx context.Context
 		entry := queue[0]
 		queue = queue[1:]
 		if entry.node != nil {
-			addToQueue(l.getSymbolAndEntries(ctx, entry.node.Pos(), entry.node, program, isRename, implementations))
+			addToQueue(l.getSymbolAndEntries(ctx, entry.node.Pos(), entry.node, program, isRename, implementations, cache))
 		}
 	}
 	return SymbolAndEntriesData{OriginalNode: node, SymbolsAndEntries: implementationEntries, Position: position}, true
@@ -729,6 +731,7 @@ func (l *LanguageService) getSymbolAndEntries(
 	program *compiler.Program,
 	isRename bool,
 	implementations bool,
+	cache *searchCache,
 ) []*SymbolAndEntries {
 	var options refOptions
 	if !isRename {
@@ -740,7 +743,7 @@ func (l *LanguageService) getSymbolAndEntries(
 		options.use = referenceUseRename
 		options.useAliasesForRename = l.UserPreferences().ProvidePrefixAndSuffixTextForRename.IsTrueOrUnknown()
 	}
-	return l.getReferencedSymbolsForNode(ctx, position, node, program, program.GetSourceFiles(), options)
+	return l.getReferencedSymbolsForNode(ctx, position, node, program, cache, options)
 }
 
 func (l *LanguageService) ProvideReferences(ctx context.Context, params *lsproto.ReferenceParams, orchestrator CrossProjectOrchestrator) (lsproto.ReferencesResponse, error) {
@@ -1199,7 +1202,7 @@ func (l *LanguageService) mergeReferences(program *compiler.Program, referencesT
 // GetReferencedSymbolsForNode returns all referenced symbols and their reference entries for the given node.
 // It returns all referenced symbols and their reference entries for the given node across the provided source files.
 func (l *LanguageService) GetReferencedSymbolsForNode(ctx context.Context, position int, node *ast.Node, sourceFiles []*ast.SourceFile) []*SymbolAndEntries {
-	return l.getReferencedSymbolsForNode(ctx, position, node, l.program, sourceFiles, refOptions{
+	return l.getReferencedSymbolsForNode(ctx, position, node, l.program, newSearchCache(sourceFiles), refOptions{
 		use: referenceUseReferences,
 	})
 }
@@ -1265,12 +1268,9 @@ func (l *LanguageService) GetSignatureUsages(ctx context.Context, signatureDecl 
 
 // === functions for find all ref implementation ===
 
-func (l *LanguageService) getReferencedSymbolsForNode(ctx context.Context, position int, node *ast.Node, program *compiler.Program, sourceFiles []*ast.SourceFile, options refOptions) []*SymbolAndEntries {
+func (l *LanguageService) getReferencedSymbolsForNode(ctx context.Context, position int, node *ast.Node, program *compiler.Program, cache *searchCache, options refOptions) []*SymbolAndEntries {
 	// !!! cancellationToken
-	sourceFilesSet := collections.NewSetWithSizeHint[tspath.RootedFilePath](len(sourceFiles))
-	for _, file := range sourceFiles {
-		sourceFilesSet.Add(file.FileName())
-	}
+	sourceFiles, sourceFilesSet := cache.sourceFiles, cache.sourceFilesSet
 
 	if options.use == referenceUseReferences || options.use == referenceUseRename {
 		node = getAdjustedLocation(node, options.use == referenceUseRename, ast.GetSourceFileOfNode(node))
@@ -1338,15 +1338,15 @@ func (l *LanguageService) getReferencedSymbolsForNode(ctx context.Context, posit
 		return l.getReferencedSymbolsForModule(checker, program, symbol.Parent(), false /*excludeImportTypeOfExportEquals*/, sourceFiles, sourceFilesSet)
 	}
 
-	moduleReferences := l.getReferencedSymbolsForModuleIfDeclaredBySourceFile(ctx, symbol, program, sourceFiles, checker, options, sourceFilesSet)
+	moduleReferences := l.getReferencedSymbolsForModuleIfDeclaredBySourceFile(ctx, symbol, program, cache, checker, options)
 	if moduleReferences != nil && symbol.Flags()&ast.SymbolFlagsTransient == 0 {
 		return moduleReferences
 	}
 
 	aliasedSymbol := getMergedAliasedSymbolOfNamespaceExportDeclaration(node, symbol, checker)
-	moduleReferencesOfExportTarget := l.getReferencedSymbolsForModuleIfDeclaredBySourceFile(ctx, aliasedSymbol, program, sourceFiles, checker, options, sourceFilesSet)
+	moduleReferencesOfExportTarget := l.getReferencedSymbolsForModuleIfDeclaredBySourceFile(ctx, aliasedSymbol, program, cache, checker, options)
 
-	references := getReferencedSymbolsForSymbol(ctx, program, symbol, node, sourceFiles, sourceFilesSet, checker, options)
+	references := getReferencedSymbolsForSymbol(ctx, program, symbol, node, cache, checker, options)
 	return l.mergeReferences(program, moduleReferences, references, moduleReferencesOfExportTarget)
 }
 
@@ -1397,7 +1397,7 @@ func isStringLiteralPropertyReference(node *ast.StringLiteralLike, checker *chec
 	return false
 }
 
-func (l *LanguageService) getReferencedSymbolsForModuleIfDeclaredBySourceFile(ctx context.Context, symbol *ast.Symbol, program *compiler.Program, sourceFiles []*ast.SourceFile, checker *checker.Checker, options refOptions, sourceFilesSet *collections.Set[tspath.RootedFilePath]) []*SymbolAndEntries {
+func (l *LanguageService) getReferencedSymbolsForModuleIfDeclaredBySourceFile(ctx context.Context, symbol *ast.Symbol, program *compiler.Program, cache *searchCache, checker *checker.Checker, options refOptions) []*SymbolAndEntries {
 	var moduleSourceFileName tspath.RootedFilePath
 	if symbol == nil || !((symbol.Flags()&ast.SymbolFlagsModule != 0) && len(symbol.Declarations()) != 0) {
 		return nil
@@ -1409,12 +1409,12 @@ func (l *LanguageService) getReferencedSymbolsForModuleIfDeclaredBySourceFile(ct
 	}
 	exportEquals := symbol.Exports().Get(ast.InternalSymbolNameExportEquals)
 	// If exportEquals != nil, we're about to add references to `import("mod")` anyway, so don't double-count them.
-	moduleReferences := l.getReferencedSymbolsForModule(checker, program, symbol, exportEquals != nil, sourceFiles, sourceFilesSet)
-	if exportEquals == nil || exportEquals.Flags()&ast.SymbolFlagsAlias == 0 || !sourceFilesSet.Has(moduleSourceFileName) {
+	moduleReferences := l.getReferencedSymbolsForModule(checker, program, symbol, exportEquals != nil, cache.sourceFiles, cache.sourceFilesSet)
+	if exportEquals == nil || exportEquals.Flags()&ast.SymbolFlagsAlias == 0 || !cache.sourceFilesSet.Has(moduleSourceFileName) {
 		return moduleReferences
 	}
 	symbol, _ = checker.ResolveAlias(exportEquals)
-	return l.mergeReferences(program, moduleReferences, getReferencedSymbolsForSymbol(ctx, program, symbol /*node*/, nil, sourceFiles, sourceFilesSet, checker /*, cancellationToken*/, options))
+	return l.mergeReferences(program, moduleReferences, getReferencedSymbolsForSymbol(ctx, program, symbol /*node*/, nil, cache, checker /*, cancellationToken*/, options))
 }
 
 func getReferencedSymbolsSpecial(node *ast.Node, sourceFiles []*ast.SourceFile) []*SymbolAndEntries {
@@ -1795,7 +1795,7 @@ func getSpecialSearchKind(node *ast.Node) string {
 	}
 }
 
-func getReferencedSymbolsForSymbol(ctx context.Context, program *compiler.Program, originalSymbol *ast.Symbol, node *ast.Node, sourceFiles []*ast.SourceFile, sourceFilesSet *collections.Set[tspath.RootedFilePath], checker *checker.Checker, options refOptions) []*SymbolAndEntries {
+func getReferencedSymbolsForSymbol(ctx context.Context, program *compiler.Program, originalSymbol *ast.Symbol, node *ast.Node, cache *searchCache, checker *checker.Checker, options refOptions) []*SymbolAndEntries {
 	// Core find-all-references algorithm for a normal symbol.
 
 	symbol := core.Coalesce(skipPastExportOrImportSpecifierOrUnion(originalSymbol, node, checker /*useLocalSymbolForExportSpecifier*/, !isForRenameWithPrefixAndSuffixText(options)), originalSymbol)
@@ -1805,7 +1805,7 @@ func getReferencedSymbolsForSymbol(ctx context.Context, program *compiler.Progra
 	if options.use != referenceUseRename {
 		searchMeaning = getIntersectingMeaningFromDeclarations(node, symbol, ast.SemanticMeaningAll)
 	}
-	state := newState(ctx, program, sourceFiles, sourceFilesSet, node, checker, searchMeaning, options)
+	state := newState(ctx, program, cache, node, checker, searchMeaning, options)
 
 	var exportSpecifier *ast.Node
 	if isForRenameWithPrefixAndSuffixText(options) && len(symbol.Declarations()) != 0 {
@@ -1850,9 +1850,62 @@ type inheritKey struct {
 	parent *ast.Symbol
 }
 
+type referenceLocationsKey struct {
+	container *ast.Node
+	text      string
+}
+
+// searchCache holds values that every search over the same source files computes alike. Sharing one between the searches of
+// a request avoids repeating work that grows with the size of the program. It is not safe for concurrent use.
+type searchCache struct {
+	sourceFiles    []*ast.SourceFile
+	sourceFilesSet *collections.Set[tspath.RootedFilePath]
+	// The result of getDirectImportsMap, whose symbols belong to directImportsChecker.
+	directImports        map[*ast.Symbol][]*ast.Node
+	directImportsChecker *checker.Checker
+	// The nodes touching each match of a name in a container.
+	referenceLocations map[referenceLocationsKey][]*ast.Node
+}
+
+func newSearchCache(sourceFiles []*ast.SourceFile) *searchCache {
+	sourceFilesSet := collections.NewSetWithSizeHint[tspath.RootedFilePath](len(sourceFiles))
+	for _, file := range sourceFiles {
+		sourceFilesSet.Add(file.FileName())
+	}
+	return &searchCache{
+		sourceFiles:        sourceFiles,
+		sourceFilesSet:     sourceFilesSet,
+		referenceLocations: map[referenceLocationsKey][]*ast.Node{},
+	}
+}
+
+func (cache *searchCache) getDirectImports(ctx context.Context, program *compiler.Program, checker *checker.Checker) map[*ast.Symbol][]*ast.Node {
+	if cache.directImports != nil && cache.directImportsChecker == checker {
+		return cache.directImports
+	}
+	directImports := getDirectImportsMap(ctx, program, cache.sourceFiles, checker)
+	// The map is incomplete if the request was canceled.
+	if ctx.Err() == nil {
+		cache.directImports = directImports
+		cache.directImportsChecker = checker
+	}
+	return directImports
+}
+
+func (cache *searchCache) getReferenceLocations(sourceFile *ast.SourceFile, container *ast.Node, text string) []*ast.Node {
+	key := referenceLocationsKey{container: container, text: text}
+	if locations, ok := cache.referenceLocations[key]; ok {
+		return locations
+	}
+	locations := core.Map(astnav.GetPossibleSymbolReferencePositions(sourceFile, text, container), func(position int) *ast.Node {
+		return astnav.GetTouchingPropertyName(sourceFile, position)
+	})
+	cache.referenceLocations[key] = locations
+	return locations
+}
+
 type refState struct {
-	sourceFiles                  []*ast.SourceFile
-	sourceFilesSet               *collections.Set[tspath.RootedFilePath]
+	cache                        *searchCache
 	specialSearchKind            string // "none", "constructor", or "class"
 	checker                      *checker.Checker
 	ctx                          context.Context
@@ -1868,10 +1921,9 @@ type refState struct {
 	sourceFileToSeenSymbols      map[*ast.SourceFile]*collections.Set[*ast.Symbol]
 }
 
-func newState(ctx context.Context, program *compiler.Program, sourceFiles []*ast.SourceFile, sourceFilesSet *collections.Set[tspath.RootedFilePath], node *ast.Node, checker *checker.Checker, searchMeaning ast.SemanticMeaning, options refOptions) *refState {
+func newState(ctx context.Context, program *compiler.Program, cache *searchCache, node *ast.Node, checker *checker.Checker, searchMeaning ast.SemanticMeaning, options refOptions) *refState {
 	return &refState{
-		sourceFiles:             sourceFiles,
-		sourceFilesSet:          sourceFilesSet,
+		cache:                   cache,
 		specialSearchKind:       getSpecialSearchKind(node),
 		checker:                 checker,
 		ctx:                     ctx,
@@ -1885,12 +1937,12 @@ func newState(ctx context.Context, program *compiler.Program, sourceFiles []*ast
 }
 
 func (state *refState) includesSourceFile(sourceFile *ast.SourceFile) bool {
-	return state.sourceFilesSet.Has(sourceFile.FileName())
+	return state.cache.sourceFilesSet.Has(sourceFile.FileName())
 }
 
 func (state *refState) getImportSearches(exportSymbol *ast.Symbol, exportInfo *ExportInfo) *ImportsResult {
 	if state.importTracker == nil {
-		state.importTracker = createImportTracker(state.ctx, state.program, state.sourceFiles, state.sourceFilesSet, state.checker)
+		state.importTracker = createImportTracker(state.ctx, state.program, state.cache, state.checker)
 	}
 	return state.importTracker(exportSymbol, exportInfo, state.options.use == referenceUseRename)
 }
@@ -2116,11 +2168,11 @@ func (state *refState) getReferencesInContainerOrFiles(symbol *ast.Symbol, searc
 	// Try to get the smallest valid scope that we can limit our search to;
 	// otherwise we'll need to search globally (i.e. include each file).
 	if scope := getSymbolScope(symbol); scope != nil {
-		addReferencesHere := scope.Kind != ast.KindSourceFile || slices.Contains(state.sourceFiles, scope.AsSourceFile())
+		addReferencesHere := scope.Kind != ast.KindSourceFile || slices.Contains(state.cache.sourceFiles, scope.AsSourceFile())
 		state.getReferencesInContainer(scope, ast.GetSourceFileOfNode(scope), search, addReferencesHere)
 	} else {
 		// Global search
-		for _, sourceFile := range state.sourceFiles {
+		for _, sourceFile := range state.cache.sourceFiles {
 			// state.cancellationToken.throwIfCancellationRequested();
 			state.searchForName(sourceFile, search)
 		}
@@ -2140,8 +2192,8 @@ func (state *refState) getReferencesInContainer(container *ast.Node, sourceFile 
 		return
 	}
 
-	for _, position := range astnav.GetPossibleSymbolReferencePositions(sourceFile, search.text, container) {
-		state.getReferencesAtLocation(sourceFile, position, search, addReferencesHere)
+	for _, referenceLocation := range state.cache.getReferenceLocations(sourceFile, container, search.text) {
+		state.getReferencesAtLocation(referenceLocation, search, addReferencesHere)
 	}
 }
 
@@ -2160,9 +2212,7 @@ func (state *refState) markSearchedSymbols(sourceFile *ast.SourceFile, symbols [
 	return anyNewSymbols
 }
 
-func (state *refState) getReferencesAtLocation(sourceFile *ast.SourceFile, position int, search *refSearch, addReferencesHere bool) {
-	referenceLocation := astnav.GetTouchingPropertyName(sourceFile, position)
-
+func (state *refState) getReferencesAtLocation(referenceLocation *ast.Node, search *refSearch, addReferencesHere bool) {
 	if !isValidReferencePosition(referenceLocation, search.text) {
 		// This wasn't the start of a token.  Check to see if it might be a
 		// match in a comment or string if that's what the caller is asking

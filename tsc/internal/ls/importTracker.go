@@ -72,10 +72,10 @@ type ModuleReference struct {
 }
 
 // Creates the imports map and returns an ImportTracker that uses it. Call this lazily to avoid calling `getDirectImportsMap` unnecessarily.
-func createImportTracker(ctx context.Context, program *compiler.Program, sourceFiles []*ast.SourceFile, sourceFilesSet *collections.Set[tspath.RootedFilePath], checker *checker.Checker) ImportTracker {
-	allDirectImports := getDirectImportsMap(ctx, program, sourceFiles, checker)
+func createImportTracker(ctx context.Context, program *compiler.Program, cache *searchCache, checker *checker.Checker) ImportTracker {
+	allDirectImports := cache.getDirectImports(ctx, program, checker)
 	return func(exportSymbol *ast.Symbol, exportInfo *ExportInfo, isForRename bool) *ImportsResult {
-		directImports, indirectUsers := getImportersForExport(sourceFiles, sourceFilesSet, allDirectImports, exportInfo, checker)
+		directImports, indirectUsers := getImportersForExport(cache.sourceFiles, cache.sourceFilesSet, allDirectImports, exportInfo, checker)
 		importSearches, singleReferences := getSearchesFromDirectImports(directImports, exportSymbol, exportInfo.exportKind, checker, isForRename)
 		return &ImportsResult{importSearches, singleReferences, indirectUsers}
 	}

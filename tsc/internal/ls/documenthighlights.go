@@ -141,7 +141,7 @@ func combineMultiDocumentHighlights(results []lsproto.MultiDocumentHighlightsOrN
 
 func (l *LanguageService) getSemanticDocumentHighlights(ctx context.Context, position int, node *ast.Node, program *compiler.Program, sourceFiles []*ast.SourceFile) []*lsproto.MultiDocumentHighlight {
 	options := refOptions{use: referenceUseNone}
-	referenceEntries := l.getReferencedSymbolsForNode(ctx, position, node, program, sourceFiles, options)
+	referenceEntries := l.getReferencedSymbolsForNode(ctx, position, node, program, newSearchCache(sourceFiles), options)
 	if referenceEntries == nil {
 		return nil
 	}
