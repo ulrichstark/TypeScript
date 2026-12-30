@@ -1,0 +1,39 @@
+//// [tests/cases/compiler/moduleInstanceStateExportSpecifierOrder.ts] ////
+
+=== moduleInstanceStateExportSpecifierOrder.ts ===
+// https://github.com/microsoft/TypeScript/issues/66115
+// Whether a namespace is instantiated must not depend on the order of its export specifiers.
+
+declare namespace TypesFirst {
+>TypesFirst : Symbol(TypesFirst, Decl(moduleInstanceStateExportSpecifierOrder.ts, 0, 0))
+
+    namespace Inner { interface Options {} export { Types, Options }; }
+>Inner : Symbol(Inner, Decl(moduleInstanceStateExportSpecifierOrder.ts, 3, 30))
+>Options : Symbol(Options, Decl(moduleInstanceStateExportSpecifierOrder.ts, 4, 21))
+>Types : Symbol(Types, Decl(moduleInstanceStateExportSpecifierOrder.ts, 4, 51))
+>Options : Symbol(Options, Decl(moduleInstanceStateExportSpecifierOrder.ts, 4, 58))
+
+    namespace Types { interface Result {} }
+>Types : Symbol(Types, Decl(moduleInstanceStateExportSpecifierOrder.ts, 4, 71))
+>Result : Symbol(Result, Decl(moduleInstanceStateExportSpecifierOrder.ts, 5, 21))
+}
+declare namespace OptionsFirst {
+>OptionsFirst : Symbol(OptionsFirst, Decl(moduleInstanceStateExportSpecifierOrder.ts, 6, 1))
+
+    namespace Inner { interface Options {} export { Options, Types }; }
+>Inner : Symbol(Inner, Decl(moduleInstanceStateExportSpecifierOrder.ts, 7, 32))
+>Options : Symbol(Options, Decl(moduleInstanceStateExportSpecifierOrder.ts, 8, 21))
+>Options : Symbol(Options, Decl(moduleInstanceStateExportSpecifierOrder.ts, 8, 51))
+>Types : Symbol(Types, Decl(moduleInstanceStateExportSpecifierOrder.ts, 8, 60))
+
+    namespace Types { interface Result {} }
+>Types : Symbol(Types, Decl(moduleInstanceStateExportSpecifierOrder.ts, 8, 71))
+>Result : Symbol(Result, Decl(moduleInstanceStateExportSpecifierOrder.ts, 9, 21))
+}
+
+const typesFirst = TypesFirst;
+>typesFirst : Symbol(typesFirst, Decl(moduleInstanceStateExportSpecifierOrder.ts, 12, 5))
+
+const optionsFirst = OptionsFirst;
+>optionsFirst : Symbol(optionsFirst, Decl(moduleInstanceStateExportSpecifierOrder.ts, 13, 5))
+

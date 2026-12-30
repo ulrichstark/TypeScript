@@ -2410,19 +2410,25 @@ func IsBreakOrContinueStatement(node *Node) bool {
 // prior to invoking `GetModuleInstanceState` is not sufficient. It is, however, necessary that the `Parent` pointers
 // for all ancestors of the `Node` provided to `GetModuleInstanceState` have been set.
 
+// ancestorStack is a stack of virtual `Parent` pointers; nil is the empty stack. Entries are immutable and link to the
+// previous one, so a stack can be extended in several ways without affecting others that share its lower entries.
+type ancestorStack struct {
+	parent   *Node
+	previous *ancestorStack
+}
+
 // Push a virtual parent pointer onto `ancestors` and return it.
-func pushAncestor(ancestors []*Node, parent *Node) []*Node {
-	return append(ancestors, parent)
+func pushAncestor(ancestors *ancestorStack, parent *Node) *ancestorStack {
+	return &ancestorStack{parent: parent, previous: ancestors}
 }
 
 // If a virtual `Parent` exists on the stack, returns the previous stack entry and the virtual `Parent“.
 // Otherwise, we return `nil` and the value of `node.Parent`.
-func popAncestor(ancestors []*Node, node *Node) ([]*Node, *Node) {
-	if len(ancestors) == 0 {
+func popAncestor(ancestors *ancestorStack, node *Node) (*ancestorStack, *Node) {
+	if ancestors == nil {
 		return nil, node.Parent
 	}
-	n := len(ancestors) - 1
-	return ancestors[:n], ancestors[n]
+	return ancestors.previous, ancestors.parent
 }
 
 type ModuleInstanceState int32
@@ -2438,7 +2444,7 @@ func GetModuleInstanceState(node *Node) ModuleInstanceState {
 	return getModuleInstanceState(node, nil, nil)
 }
 
-func getModuleInstanceState(node *Node, ancestors []*Node, visited map[NodeId]ModuleInstanceState) ModuleInstanceState {
+func getModuleInstanceState(node *Node, ancestors *ancestorStack, visited map[NodeId]ModuleInstanceState) ModuleInstanceState {
 	module := node.AsModuleDeclaration()
 	if module.Body != nil {
 		return getModuleInstanceStateCached(module.Body, pushAncestor(ancestors, node), visited)
@@ -2447,7 +2453,7 @@ func getModuleInstanceState(node *Node, ancestors []*Node, visited map[NodeId]Mo
 	}
 }
 
-func getModuleInstanceStateCached(node *Node, ancestors []*Node, visited map[NodeId]ModuleInstanceState) ModuleInstanceState {
+func getModuleInstanceStateCached(node *Node, ancestors *ancestorStack, visited map[NodeId]ModuleInstanceState) ModuleInstanceState {
 	if visited == nil {
 		visited = make(map[NodeId]ModuleInstanceState)
 	}
@@ -2464,7 +2470,7 @@ func getModuleInstanceStateCached(node *Node, ancestors []*Node, visited map[Nod
 	return result
 }
 
-func getModuleInstanceStateWorker(node *Node, ancestors []*Node, visited map[NodeId]ModuleInstanceState) ModuleInstanceState {
+func getModuleInstanceStateWorker(node *Node, ancestors *ancestorStack, visited map[NodeId]ModuleInstanceState) ModuleInstanceState {
 	// A module is uninstantiated if it contains only
 	switch node.Kind {
 	case KindInterfaceDeclaration, KindTypeAliasDeclaration, KindJSTypeAliasDeclaration:
@@ -2518,7 +2524,7 @@ func getModuleInstanceStateWorker(node *Node, ancestors []*Node, visited map[Nod
 	return ModuleInstanceStateInstantiated
 }
 
-func getModuleInstanceStateForAliasTarget(node *Node, ancestors []*Node, visited map[NodeId]ModuleInstanceState) ModuleInstanceState {
+func getModuleInstanceStateForAliasTarget(node *Node, ancestors *ancestorStack, visited map[NodeId]ModuleInstanceState) ModuleInstanceState {
 	name := node.PropertyNameOrName()
 	if name.Kind != KindIdentifier {
 		// Skip for invalid syntax like this: export { "x" }

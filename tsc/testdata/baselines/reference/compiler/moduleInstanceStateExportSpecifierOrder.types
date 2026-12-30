@@ -1,0 +1,29 @@
+//// [tests/cases/compiler/moduleInstanceStateExportSpecifierOrder.ts] ////
+
+=== moduleInstanceStateExportSpecifierOrder.ts ===
+// https://github.com/microsoft/TypeScript/issues/66115
+// Whether a namespace is instantiated must not depend on the order of its export specifiers.
+
+declare namespace TypesFirst {
+    namespace Inner { interface Options {} export { Types, Options }; }
+>Types : any
+>Options : any
+
+    namespace Types { interface Result {} }
+}
+declare namespace OptionsFirst {
+    namespace Inner { interface Options {} export { Options, Types }; }
+>Options : any
+>Types : any
+
+    namespace Types { interface Result {} }
+}
+
+const typesFirst = TypesFirst;
+>typesFirst : any
+>TypesFirst : any
+
+const optionsFirst = OptionsFirst;
+>optionsFirst : any
+>OptionsFirst : any
+
